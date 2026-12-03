@@ -13,6 +13,10 @@ UPS 查询由网关拉起的**本地 HTTP 子进程**（代际 generation）应�
 - 旧进程退出 / 被替换时，关闭它已接手的全部前端连接；**发到一半的响应就地截断，
   绝不会交给新进程续写**；
 - 启动失败不影响已有 active 代际；无 active 时端口与排队机制照常工作，可再次 start 恢复。
+- **就绪判定（已修复）**：健康响应即使分多个 TCP 段到达，网关也会读到对端关闭、
+  拼齐并确认 `200 + ok=true` 后才判就绪；新进程只有在 `UPS_START_TIMEOUT` 内确认
+  就绪才能接流，到期未确认则启动接口报 500、候选进程被回收；迟到回包不能让进程
+  上线，也不影响下一次正常启动。
 
 ## 架构
 
@@ -55,7 +59,7 @@ ups_gateway/
   main.py         入口：启动中继 + 控制面 + 自动拉起第一代 worker；信号优雅关停
 scripts/
   demo.sh         对 Compose 栈的交互式 curl 走查
-  e2e_check.py    41 项端到端断言（--mode spawn 自拉起 / --mode target 打已运行栈）
+  e2e_check.py    61 项端到端断言（--mode spawn 自拉起 / --mode target 打已运行栈）
 examples/api-examples.md   可复制的 curl API 样例与预期输出
 Dockerfile / docker-compose.yml / requirements.txt
 REPORT.md         收尾报告：做成了什么、实测结果、剩余事项
@@ -107,7 +111,7 @@ python3 scripts/e2e_check.py --mode spawn
 | `UPS_WORKER_HOST` | `127.0.0.1` | 同 | worker 子进程回环监听地址 |
 | `UPS_MAX_WAITING` | `64` | `16` | 未分派连接的有界等待队列上限 |
 | `UPS_WAIT_TIMEOUT` | `10` | `5` | 排队等待就绪代际的最长秒数，超时 503 |
-| `UPS_START_TIMEOUT` | `15` | `15` | 新 worker 等待 `/healthz` 就绪的最长秒数 |
+| `UPS_START_TIMEOUT` | `15` | `15` | 新 worker 等待 `/healthz` 就绪的最长秒数；到期未确认就绪即判启动失败并回收候选，迟到回包无效 |
 | `UPS_HEALTH_POLL_INTERVAL` | `0.25` | `0.25` | 就绪探测间隔 |
 | `UPS_STOP_GRACE` | `4` | `3` | 旧进程 SIGTERM 后宽限秒数，超时 SIGKILL 进程组 |
 | `UPS_AUTOSTART` | `1` | `1` | 网关启动后自动拉起第一代 worker |
@@ -119,7 +123,7 @@ python3 scripts/e2e_check.py --mode spawn
 | `GET /healthz` | 控制面存活探针 |
 | `GET /control/status` | 前端端口、active 代际、队列长度、计数器、全部代际状态 |
 | `GET /control/events?limit=N` | 关键动作事件流（换代/排队/拒绝/超时/关连接/失败） |
-| `POST /control/start` | 拉起新一代并原子切换、退役旧代际；body `{"simulate_failure": false}` |
+| `POST /control/start` | 拉起新一代并原子切换、退役旧代际；body `{"simulate_failure": false}`，另可选 `health_delay_s`/`health_chunk_size`/`health_chunk_delay_s` 演练迟到回包与分段健康响应 |
 | `POST /control/simulate-start-failure` | 显式模拟启动失败（等价 `simulate_failure:true`） |
 | `POST /control/stop` | 撤下 active 并停止所有在跑代际；前端端口继续接入排队 |
 | `POST /control/restart` | stop → start 的显式换代（演示无就绪窗口） |
@@ -135,7 +139,7 @@ UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 更多可复制样例见 [`examples/api-examples.md`](examples/api-examples.md)；
 实测过程与结果见 [`REPORT.md`](REPORT.md)。
 
-## 自测覆盖（scripts/e2e_check.py，41 项断言）
+## 自测覆盖（scripts/e2e_check.py，61 项断言）
 
 1. autostart 后固定端口返回样例状态且 PID 与 active 一致；
 2. `/control/start` 换代：同一端口、PID 变化、旧代际 `stopped`；
@@ -145,7 +149,12 @@ UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 5. 排队超时精确返回 `503 no_ready_worker`，耗时与配置一致；
 6. 模拟启动失败返回 500 且带回子进程日志；失败后 active 为 null 时空档查询得 503；
    正常 start 恢复；已有 active 时失败演练不中断现服务；
-7. 事件类型完整、计数器符合预期。
+7. **就绪判定修复专项**：分段健康响应在时限内收齐即判就绪并接流；健康回包迟到
+   （超过 `UPS_START_TIMEOUT`）时启动接口约在超时时点返回 500、候选标记 `failed`
+   并被回收、旧 active 不变；事件含 `ready_timeout`/`start_failed`；迟到回包后
+   再启动正常上线新 PID；无旧进程空档下排队连接按各自 `wait_timeout` 原期限等待、
+   不被迟到回包唤醒，随后 start 恢复并排空；
+8. 事件类型完整、计数器符合预期。
 
 ## 设计说明：为什么半截响应不可能被新进程续写
 

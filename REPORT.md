@@ -3,6 +3,69 @@
 日期：2026-12-03　工作目录：`/workspace`（git 仓库 `main`，初始提交为空树，
 本次全部为新增文件，未提交）。
 
+## 〇、本轮修复：启动时的就绪判定（2026-12-03）
+
+### 问题（值班员反馈的两类误判）
+
+1. **就绪进程被拒绝**：`Supervisor._probe_health()` 只 `read()` 一次就判定。
+   当 worker 的 `/healthz` 响应被拆成多个 TCP 段、第一段只含响应头（不含
+   响应体 `"ok"`）时，探测误判为未就绪，导致本已就绪的进程在
+   `UPS_START_TIMEOUT` 内一直通不过检查、最终启动失败。
+2. **超时回包的进程被设为现役**：`_wait_ready()` 仅在每轮循环开头比对截止时间，
+   而在途探测（连接 1s / 读 1.5s 超时）会越过 `UPS_START_TIMEOUT`。若回包在
+   截止时间之后、但仍落在某次探测的读窗口内，循环拿到 `True` 直接返回，
+   迟到确认把进程提升为就绪/现役。已实测复现：`start_timeout=1s`、回包 1.3s
+   时旧代码 `_wait_ready -> True`（1.30s）。
+3. 附带发现一个**潜伏缺陷**：旧判定用裸字节串 `b'"ok":true'` 匹配响应体，
+   而 FastAPI/Starlette 实际输出带空格的 `{"ok": true, ...}`，真实健康响应的
+   响应体断言永远不成立（此前仅靠轮询到进程退出等路径掩盖）。
+
+### 修复内容
+
+- `ups_gateway/supervisor.py`
+  - `_probe_health(gen, *, deadline)`：改为在统一的**绝对截止时间**内持续读到
+    对端关闭（`Connection: close`），把分次到达的响应片段完整拼接，再用
+    `_is_health_ok()` 判定；连接/每次读取都受剩余预算约束，读取总量封顶
+    `HEALTH_MAX_BYTES=16KiB`。健康响应分段到达、只要时限内收齐并确认成功即就绪。
+  - `_is_health_ok()`：状态行校验 `HTTP/1.x` + `200`，响应体改用 `json.loads`
+    解析后判定 `ok is True`，兼容合法 JSON 的空格/换行写法（修掉潜伏缺陷）。
+  - `_wait_ready()`：每次探测传入同一绝对 deadline，预算用尽立即返回并记录
+    新事件 `ready_timeout`；探测返回后再做一次截止时间双保险校验。**任何迟到
+    确认都无法越过 `UPS_START_TIMEOUT`**；超时代际随即被 `_terminate()` 回收、
+    标记 `failed`。启动由 `_control_lock` 串行化，迟到回包属于上一轮、其代际已
+    回收，端口逐代际唯一，因而既不能让旧进程上线，也不影响下一次正常启动。
+- `ups_gateway/worker.py`：新增三个仅在显式演练时生效的开关
+  （`UPS_HEALTH_DELAY_S` / `UPS_HEALTH_CHUNK_SIZE` / `UPS_HEALTH_CHUNK_DELAY_S`）。
+  `/healthz` 改为纯 ASGI 路由（`starlette.routing.Route` + 自控字节），可制造
+  "延迟回包"与"分段响应"；默认全关，行为与原 JSON 健康响应一致。
+- `ups_gateway/control.py`：`POST /control/start` 请求体新增可选字段
+  `health_delay_s` / `health_chunk_size` / `health_chunk_delay_s`（带范围校验，
+  默认 0/关闭），经 `HealthSim` 透传到子进程环境变量；正常换代不传这些字段，
+  路径不变。
+- 语义保持：有旧进程时启动失败，旧 active 不动、继续接流；无旧进程时 active
+  为 `null`，已排队查询按各自 `UPS_WAIT_TIMEOUT` 原期限等待（不被启动超时提前
+  打断、不被迟到回包唤醒）。
+
+### 实测结果（本轮）
+
+- 单元级复现/验证脚本（`/tmp/upshome/repro/`，仅本机临时目录，未入库）：
+  修复前复现分段响应 `_probe_health -> False`、迟到回包 `_wait_ready -> True`；
+  修复后 6 个用例全部通过（分段 4×0.3s/8×0.1s 在时限内→就绪；回包 3s 对超时
+  2s、回包 1.3s 对超时 1s、分段 3.6s 对超时 2s 均在约超时时点返回 not-ready；
+  HTTP 500 不就绪）。
+- 端到端：`scripts/e2e_check.py` 新增场景 7（4 个子场景、20 条断言），
+  **spawn 与 target 两种模式均 61/61 通过、退出码 0**。覆盖：分段健康响应在
+  时限内收齐即就绪并接流；迟到回包时接口在约 `start_timeout`（+回收宽限）处
+  返回 500、候选 `failed`/被回收、旧 active 不变、事件含 `ready_timeout`；
+  迟到后再启动正常上线新 PID；无旧进程空档排队连接按自身 `wait_timeout` 得 503、
+  随后 start 恢复并排空。
+- `scripts/demo.sh` 对真实实例走查退出码 0，新增 4b/4c/4d 三段演示
+  （分段到达、启动超时、再启动）。
+- 静态检查：`python3 -m compileall ups_gateway scripts/e2e_check.py`、
+  `bash -n scripts/demo.sh` 均通过。
+
+---
+
 ## 一、做成了什么
 
 按需求交付了一个可直接用 Docker Compose 启动的 Python 服务，完整覆盖
@@ -22,7 +85,7 @@
 | 发到一半的响应不能交给新进程续写 | 架构级保证 | 每条前端连接只建立一次到固定代际后端的连接，两个泵单向拷贝字节，**无 HTTP 解析、无缓存、无重试/重连**；会话与代际 1:1 钉死，任一端结束即整条拆除。自测用慢流断言旧连接收到 EOF、无 `done`、字节中不出现新 PID |
 | Docker Compose 启动 | `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`requirements.txt` | `python:3.12-slim` + 锁定版本 fastapi 0.165.0 / uvicorn[standard] 0.55.0；非 root 用户；HEALTHCHECK 打控制面 `/healthz`；端口 `"${UPS_FRONT_HOST_PORT:-8080}:8080"` 与 `"${UPS_CONTROL_HOST_PORT:-8000}:8000"` 可覆盖；队列/超时/宽限全部环境变量可调 |
 | 能试跑上述过程的 API 样例 | `examples/api-examples.md`、`scripts/demo.sh` | 10 节可复制 curl 样例 + 一键中文走查脚本（状态→查询→换代→5 并发排队排空→模拟失败→503 超时→恢复→事件） |
-| 自测换代与启动失败 | `scripts/e2e_check.py` | 仅用标准库的 41 项断言；`--mode spawn` 自拉起紧凑参数隔离实例；`--mode target` 对 Compose/手工栈跑同一套场景 |
+| 自测换代与启动失败 | `scripts/e2e_check.py` | 仅用标准库的 61 项断言；`--mode spawn` 自拉起紧凑参数隔离实例；`--mode target` 对 Compose/手工栈跑同一套场景（含本轮就绪判定修复专项） |
 
 额外工程处理：
 
@@ -147,6 +210,13 @@ python3 scripts/e2e_check.py --mode spawn
    Dockerfile 与 compose 已按标准写法编写、YAML 已校验、锁定依赖在本机 PyPI
    实际安装成功，应用逻辑已用同版本 FastAPI/Uvicorn 完整验证；建议在有 Docker
    的环境执行一次 `docker compose up --build` 并跑 target 自测做最终确认。
+   本轮就绪判定修复未改 Dockerfile/compose（仅改 `ups_gateway/` 包内代码与脚本/
+   文档），容器内行为与本机 `python -m ups_gateway.main` 一致。想快速演练启动
+   超时可用 `UPS_START_TIMEOUT=3 docker compose up --build -d`，再以
+   `health_delay_s:8` 调 `/control/start`。
+1b. 就绪演练开关（`health_delay_s`/`health_chunk_size`/`health_chunk_delay_s`）
+   目前只挂在控制面 `/control/start`，默认关闭、不影响正常换代；它们是排障/演练
+   设施而非生产功能，若控制面将来加鉴权应一并纳入。
 2. 生产化可再加：控制面鉴权（token / mTLS）、前端访问日志与 Prometheus 指标、
    事件持久化（当前为内存环形缓冲，重启清空）、UPS 真实协议驱动（当前为样例数据，
    `worker._sample_ups()` 处替换为 NUT/SNMP/厂商 SDK 即可，中继与换代机制不变）。

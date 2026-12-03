@@ -163,6 +163,68 @@ worker 以 `UPS_FAIL_START=1` 启动，打印
 curl -s -X POST $C/control/restart -H 'Content-Type: application/json' -d '{"reason":"manual"}'
 ```
 
+## 8a. 就绪判定修复：健康响应分段到达
+
+`/control/start` 的请求体新增三个**可选**演练字段（默认全为 0/关闭，正常换代
+不带它们，行为不变）：
+
+| 字段 | 含义 |
+|---|---|
+| `health_chunk_size` | >0 时 worker 把 `/healthz` 响应体按该字节数拆成多次 TCP 写入 |
+| `health_chunk_delay_s` | 每段写入之间的间隔秒数 |
+| `health_delay_s` | worker 收到 `/healthz` 后延迟多少秒再回包（制造迟到回包） |
+
+健康响应即使被拆成多个 TCP 段、分次到达，网关也会**读到对端关闭、把片段
+完整拼齐并确认 `200` 且 `ok=true`**，只要在 `UPS_START_TIMEOUT` 内收齐就判就绪：
+
+```bash
+# 每 64 字节一段、段间隔 0.1s；总耗时远小于启动超时，应返回 200 并成为 active
+curl -s -X POST $C/control/start -H 'Content-Type: application/json' \
+  -d '{"reason":"segmented-health","health_chunk_size":64,"health_chunk_delay_s":0.1}' \
+  | python3 -m json.tool
+# 响应里 health_sim 回显演练参数，active.state=ready / ready=true
+curl -s $F/ups/status | grep -o '"pid":[0-9]*'   # 已能正常接流
+```
+
+## 8b. 就绪判定修复：迟到回包 / 启动超时
+
+让 worker 的健康回包晚于 `UPS_START_TIMEOUT`（Compose 默认 15s）才返回。
+网关在超时那一刻就判定启动失败：**控制面返回 500、候选进程被回收
+（状态 `failed`），不会等迟到回包，迟到回包也不能让该进程上线**。
+
+```bash
+# 回包延迟 20s > 启动超时 15s；接口约 15s（而非 20s）返回
+curl -s -w '\nHTTP %{http_code}  耗时 %{time_total}s\n' -X POST $C/control/start \
+  -H 'Content-Type: application/json' -d '{"reason":"late-health","health_delay_s":20}'
+```
+
+```json
+{"ok":false,"error":"start_failed",
+ "message":"worker gen-009-... 未在 15s 内就绪",
+ "generation":"gen-009-...","active":"gen-008-...",   // 旧代际仍是 active，继续接流
+ "log_tail":["[stdout] [worker gen-009-... pid=...] listening ... (healthz sim: delay=20s ...)"]}
+```
+
+- **有旧进程**：`active` 保持为旧代际，前端查询 PID 不变，旧进程继续接流；
+- **没有旧进程**（先 `stop`）：`active` 为 `null`，已排队的查询**按各自原来的
+  `UPS_WAIT_TIMEOUT` 期限继续等待**，不会被启动超时提前打断、也不会被迟到回包唤醒；
+- 事件日志新增 `ready_timeout`，并与 `start_failed` 一起可在
+  `GET /control/events` 审计；候选代际在 `/control/status` 中为 `state=failed`。
+
+## 8c. 就绪判定修复：迟到回包后的再启动
+
+上一轮的迟到回包与其候选进程在超时后即被丢弃/回收，**不影响下一次正常启动**：
+
+```bash
+# 不带任何演练参数的普通 start，立即成功并上线新 PID
+curl -s -X POST $C/control/start -H 'Content-Type: application/json' \
+  -d '{"reason":"restart-after-timeout"}' | python3 -m json.tool
+curl -s $F/ups/status | grep -o '"pid":[0-9]*'
+```
+
+> 想更快看到超时效果，可在启动栈时调小启动超时：
+> `UPS_START_TIMEOUT=3 docker compose up --build -d`（随后用 `health_delay_s:8` 演练）。
+
 ## 9. 半截响应途中换代（验证不续写）
 
 worker 提供慢速分块流端点（每块带 `seq` 与本进程 PID/代际，最后才有 `done`）：
@@ -194,7 +256,7 @@ curl -s "$C/control/events?limit=100" | python3 -m json.tool
 # 交互式 curl 走查（对 docker compose 起的栈）
 bash scripts/demo.sh
 
-# 对已运行的 Compose 栈跑 41 项原始 TCP + HTTP 全链路断言
+# 对已运行的 Compose 栈跑 61 项原始 TCP + HTTP 全链路断言
 python3 scripts/e2e_check.py --mode target \
   --control-url http://localhost:8000 \
   --front-host 127.0.0.1 --front-port 8080

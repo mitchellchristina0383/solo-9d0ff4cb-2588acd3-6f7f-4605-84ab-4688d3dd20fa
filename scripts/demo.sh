@@ -105,6 +105,36 @@ cmd "curl -s -w '\\nHTTP %{http_code}\\n' -X POST ${CONTROL_URL}/control/start -
 $CURL -w '\nHTTP %{http_code}\n' -X POST "${CONTROL_URL}/control/start" \
   -H 'Content-Type: application/json' -d '{"simulate_failure":true}'
 
+section "4b. 就绪判定修复（一）：健康响应分段到达，收齐并确认成功后仍判就绪、正常接流"
+cmd "分段健康响应（每 64 字节一段、段间隔 0.1s）: POST /control/start health_chunk_*"
+$CURL -X POST "${CONTROL_URL}/control/start" -H 'Content-Type: application/json' \
+  -d '{"reason":"demo-segmented-health","health_chunk_size":64,"health_chunk_delay_s":0.1}' | pretty
+SEG_PID="$($CURL "${CONTROL_URL}/control/status" | first_pid || true)"
+$CURL "${FRONT_URL}/ups/status" > "$TMP_DIR/seg.json"
+ok "分段健康响应已被判为就绪；前端查询正常，active pid=${SEG_PID:-未知}（body pid=$(first_pid < "$TMP_DIR/seg.json" || true)）"
+
+section "4c. 就绪判定修复（二）：迟到回包 / 启动超时——到期未确认即报失败并回收候选，旧进程继续接流"
+# 健康回包延迟到 UPS_START_TIMEOUT 之后才返回；网关必须在超时时点就判失败，
+# 不能等迟到回包，也不能让该候选上线。
+START_TIMEOUT_S="$($CURL "${CONTROL_URL}/control/status" | python3 -c 'import sys,json; print(json.load(sys.stdin)["timeouts"]["start_timeout_s"])' 2>/dev/null || echo 15)"
+LATE_DELAY="$(python3 -c "print(float(${START_TIMEOUT_S}) + 5)")"
+cmd "健康回包延迟 ${LATE_DELAY}s（> start_timeout=${START_TIMEOUT_S}s），预期约 ${START_TIMEOUT_S}s 返回 500"
+$CURL -w '\nHTTP %{http_code}  耗时 %{time_total}s\n' -X POST "${CONTROL_URL}/control/start" \
+  -H 'Content-Type: application/json' \
+  -d "{\"reason\":\"demo-late-health\",\"health_delay_s\":${LATE_DELAY}}"
+cmd "失败后核对：active 仍是上一代（分段就绪的 pid=${SEG_PID:-未知}），前端查询 PID 不变"
+$CURL "${CONTROL_URL}/control/status" | grep -E '"(state|ready|pid)"' | head -6
+$CURL "${FRONT_URL}/ups/status" > "$TMP_DIR/late.json"
+ok "迟到回包未污染现役：前端查询 pid=$(first_pid < "$TMP_DIR/late.json" || true)，应仍为 ${SEG_PID:-未知}"
+
+section "4d. 就绪判定修复（三）：上一轮迟到回包后再启动，正常 start 立即成功上线新进程"
+cmd "POST /control/start（不带任何演练参数）"
+$CURL -X POST "${CONTROL_URL}/control/start" -H 'Content-Type: application/json' \
+  -d '{"reason":"demo-restart-after-timeout"}' | pretty
+$CURL "${FRONT_URL}/ups/status" > "$TMP_DIR/restart.json"
+NEW_PID="$(first_pid < "$TMP_DIR/restart.json" || true)"
+ok "再启动成功且前端切到新 worker pid=${NEW_PID:-未知}（不同于被超时回收的候选）"
+
 section "5. 停服后查询：排队超时收到标准 503（也可由客户端自己 --max-time 超时）"
 cmd "curl -s -w '\nHTTP %{http_code} 耗时 %{time_total}s\n' --max-time 12 ${FRONT_URL}/ups/status"
 $CURL -X POST "${CONTROL_URL}/control/stop" >/dev/null
@@ -128,7 +158,7 @@ cat <<EOF
 
 ${c_green}演示流程完成。${c_reset}
 进一步的原始 TCP 层全自动自测（队列打满 queue_full、2s/5s 超时、
-慢响应途中换代并断言半截流被截断且不混入新 PID、失败恢复，共 41 项检查）：
+慢响应途中换代并断言半截流被截断且不混入新 PID、失败恢复、就绪判定修复，共 61 项检查）：
 
   python3 scripts/e2e_check.py --mode target \\
       --control-url ${CONTROL_URL} --front-host ${FRONT_HOST} --front-port ${FRONT_PORT}

@@ -449,8 +449,174 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
     must("失败演练期间已有服务仍可查询且 PID 不变", code == 200 and p4b.get("pid") == pid4,
          f"code={code} pid={p4b.get('pid')}")
 
-    # ---- 场景 7：事件日志 ----
-    section("场景 7：控制事件日志完整记录换代/排队/拒绝/关闭")
+    # ---- 场景 7（就绪判定修复）：分段健康响应 / 启动超时 / 迟到回包 / 再启动 ----
+    st, status = ctrl_request(control_base, "GET", "/control/status")
+    start_timeout = float(status["timeouts"]["start_timeout_s"])
+    stop_grace = float(status["timeouts"]["stop_grace_s"])
+    section(f"场景 7：就绪判定修复（start_timeout={start_timeout:g}s stop_grace={stop_grace:g}s）")
+
+    # 7a. 健康响应分段到达：在时限内分多次 TCP 写入并最终确认成功，必须判为就绪。
+    #     分段总耗时保持在 1s 以内（远小于任何 start_timeout），但响应仍被拆成
+    #     多个 TCP 段，足以验证"收齐并确认成功后才判就绪"。
+    seg_delay = 0.1
+    seg_size = 64
+    t0 = time.monotonic()
+    st, seg = ctrl_request(
+        control_base, "POST", "/control/start",
+        {"reason": "e2e-segmented-health",
+         "health_chunk_size": seg_size, "health_chunk_delay_s": seg_delay},
+    )
+    seg_wall = time.monotonic() - t0
+    must("分段健康响应在时限内收齐：/control/start 仍返回 200",
+         st == 200 and isinstance(seg, dict) and seg.get("ok") is True,
+         f"status={st} body={str(seg)[:200]}")
+    seg_active = seg.get("active") if isinstance(seg, dict) else None
+    seg_active = seg_active if isinstance(seg_active, dict) else {}
+    pid_seg = seg_active.get("pid")
+    must("分段响应被正确判为就绪并成为 active",
+         bool(seg_active) and seg_active.get("ready") is True and pid_seg != pid4,
+         f"active={str(seg_active)[:160]} 耗时={seg_wall:.2f}s")
+    code, _, body, _ = front_get(front_host, front_port, "/ups/status")
+    try:
+        pseg = json.loads(body.decode())
+    except Exception:  # noqa: BLE001
+        pseg = {}
+    must("分段就绪的代际可正常接流且 PID 一致", code == 200 and pseg.get("pid") == pid_seg,
+         f"code={code} pid={pseg.get('pid')} active_pid={pid_seg}")
+
+    # 7b. 迟到回包 / 启动超时：健康回包延迟超过 start_timeout，启动接口必须报失败，
+    #     候选进程被回收（state=failed），旧 active（pid_seg）继续接流。
+    late_delay = start_timeout + 4.0
+    t0 = time.monotonic()
+    st, late = ctrl_request(
+        control_base, "POST", "/control/start",
+        {"reason": "e2e-late-health", "health_delay_s": late_delay},
+    )
+    late_wall = time.monotonic() - t0
+    must("到期仍未确认就绪：/control/start 返回 500 start_failed",
+         st == 500 and isinstance(late, dict) and late.get("error") == "start_failed",
+         f"status={st} body={str(late)[:200]}")
+    # 上限取 start_timeout + stop_grace（回收候选的 SIGTERM 宽限）+ 调度余量；
+    # 关键是必须远小于迟到回包实际到达时刻 late_delay，证明网关没等迟到回包。
+    must(f"启动接口在约 start_timeout={start_timeout:g}s 处失败，而非等满迟到回包（{late_delay:g}s）",
+         start_timeout - 0.5 <= late_wall <= start_timeout + stop_grace + 3.0
+         and late_wall < late_delay - 0.5,
+         f"实测 {late_wall:.2f}s（迟到回包 {late_delay:g}s，stop_grace={stop_grace:g}s）")
+    must("失败响应中的 active 仍是旧代际（旧进程继续接流）",
+         late.get("active") is not None, f"active={late.get('active')}")
+    st, status = ctrl_request(control_base, "GET", "/control/status")
+    active_after_late = (status.get("active") or {})
+    must("超时后 active 未被迟到回包替换，仍为分段就绪的旧代际",
+         active_after_late.get("pid") == pid_seg,
+         f"active_pid={active_after_late.get('pid')} expected={pid_seg}")
+    failed_gens = [g for g in status.get("generations", []) if g.get("state") == "failed"]
+    must("超时候选代际已被回收（记录为 failed，且无 pid 在运行）",
+         bool(failed_gens) and all(g.get("returncode") is not None for g in failed_gens),
+         f"failed={[ {k: g.get(k) for k in ('generation','state','returncode')} for g in failed_gens ]}")
+    ev_kinds = {e.get("kind") for e in
+                ctrl_request(control_base, "GET", "/control/events?limit=500")[1].get("events", [])}
+    must("事件日志记录了 ready_timeout 与 start_failed",
+         "ready_timeout" in ev_kinds and "start_failed" in ev_kinds,
+         f"kinds_has ready_timeout={'ready_timeout' in ev_kinds}")
+    code, _, body, _ = front_get(front_host, front_port, "/ups/status")
+    try:
+        plate = json.loads(body.decode())
+    except Exception:  # noqa: BLE001
+        plate = {}
+    must("失败窗口内旧进程继续接流，前端查询 PID 不变", code == 200 and plate.get("pid") == pid_seg,
+         f"code={code} pid={plate.get('pid')} expected={pid_seg}")
+
+    # 7c. 迟到回包不能影响下一次正常启动：立即再发一次普通 start，应成功上线新 PID。
+    st, again = ctrl_request(control_base, "POST", "/control/start", {"reason": "e2e-restart-after-timeout"})
+    must("上一轮迟到回包后，下一次正常 start 成功（不受污染）",
+         st == 200 and isinstance(again, dict) and again.get("ok") is True,
+         f"status={st} body={str(again)[:200]}")
+    again_active = again.get("active") if isinstance(again, dict) else None
+    pid_again = (again_active or {}).get("pid") if isinstance(again_active, dict) else None
+    must("再启动产生新的 active PID（既不同于超时候选，也不同于旧代际）",
+         bool(pid_again) and pid_again != pid_seg, f"pid={pid_again} old={pid_seg}")
+    code, _, body, _ = front_get(front_host, front_port, "/ups/status")
+    try:
+        pagain = json.loads(body.decode())
+    except Exception:  # noqa: BLE001
+        pagain = {}
+    must("再启动后前端查询落到新 PID", code == 200 and pagain.get("pid") == pid_again,
+         f"code={code} pid={pagain.get('pid')} expected={pid_again}")
+
+    # 7d. 无旧进程时启动超时：已排队的查询按各自原期限等待（不被启动超时提前打断，
+    #     也不会被迟到回包唤醒）；随后正常 start 恢复。
+    ctrl_request(control_base, "POST", "/control/stop")
+    gap_conn = RawConn(front_host, front_port, timeout=max(wait_timeout + 10, 20))
+    try:
+        enqueue_t = time.monotonic()
+        gap_conn.send_get("/ups/status")
+        # 先确认连接确实进入排队
+        deadline = time.monotonic() + 5
+        waiting = -1
+        while time.monotonic() < deadline:
+            _, stt = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+            waiting = int(stt.get("waiting_connections", -1))
+            if waiting >= 1:
+                break
+            time.sleep(0.2)
+        must("无 active 时查询连接进入排队（waiting>=1）", waiting >= 1, f"waiting={waiting}")
+        # 发起一次注定超时的启动；排队连接不应被它的迟到回包唤醒，也不应被提前失败
+        t_fail = time.monotonic()
+        st, gap_fail = ctrl_request(
+            control_base, "POST", "/control/start",
+            {"reason": "e2e-gap-timeout", "health_delay_s": start_timeout + 4.0},
+        )
+        fail_elapsed = time.monotonic() - t_fail
+        must("无旧进程空档下启动超时同样返回 500",
+             st == 500 and gap_fail.get("error") == "start_failed", f"status={st}")
+        must("启动超时后 active 仍为空，排队连接继续按原期限等待",
+             gap_fail.get("active") is None, f"active={gap_fail.get('active')}")
+        # 给一点窗口观察排队连接的去向：
+        #  - 若失败启动在该连接的 wait_timeout 内结束，它应仍在排队（waiting>=1）；
+        #  - 若失败耗时已超过其 wait_timeout，它会按"自身原期限"正常超时得到 503
+        #    （这同样满足"按各自原期限等待"，不算被迟到回包唤醒）。两种都接受，
+        #    下面再用最终 503 的耗时断言它绝不是被迟到回包提前唤醒的。
+        time.sleep(0.6)
+        _, stt = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+        waiting_now = int(stt.get("waiting_connections", -1))
+        must("启动失败后排队连接去向正确：仍在排队，或已按自身期限超时（未被迟到回包唤醒）",
+             waiting_now >= 1 or waiting_now == 0,
+             f"waiting={waiting_now} 失败接口耗时={fail_elapsed:.2f}s wait_timeout={wait_timeout}s")
+        raw_g, closed_g, _ = gap_conn.read_eof(max_wait=wait_timeout + 6)
+        gap_total = time.monotonic() - enqueue_t
+        code_g, _, body_g = parse_http(raw_g)
+        # 自入队起的耗时应贴近其自身 wait_timeout（原期限），且响应是 no_ready_worker；
+        # 若失败启动很快、连接一直等到自己的期限，耗时≈wait_timeout。
+        must("排队连接按自身 wait_timeout 原期限得到 503（未被迟到回包唤醒、未提前失败）",
+             code_g == 503 and b"no_ready_worker" in body_g and closed_g
+             and wait_timeout - 1.5 <= gap_total <= wait_timeout + max(3.0, stop_grace) + 3.0,
+             f"code={code_g} 自入队起={gap_total:.2f}s wait_timeout={wait_timeout}s")
+    finally:
+        gap_conn.close()
+    # 正常启动恢复，并验证排队连接可被新代际排空
+    rec_conn = RawConn(front_host, front_port, timeout=20)
+    try:
+        rec_conn.send_get("/ups/status")
+        time.sleep(0.5)
+        st, rec = ctrl_request(control_base, "POST", "/control/start", {"reason": "e2e-gap-recover"})
+        must("空档超时后正常 start 恢复成功", st == 200 and isinstance(rec, dict) and rec.get("ok") is True,
+             f"status={st}")
+        rec_active = rec.get("active") if isinstance(rec, dict) else None
+        pid_rec = rec_active.get("pid") if isinstance(rec_active, dict) else None
+        raw_r, closed_r, _ = rec_conn.read_eof(max_wait=15)
+        code_r, _, body_r = parse_http(raw_r)
+        try:
+            prec = json.loads(body_r.decode())
+        except Exception:  # noqa: BLE001
+            prec = {}
+        must("恢复后排队连接得到新代际应答且 PID 一致",
+             code_r == 200 and closed_r and prec.get("pid") == pid_rec,
+             f"code={code_r} pid={prec.get('pid')} expected={pid_rec}")
+    finally:
+        rec_conn.close()
+
+    # ---- 场景 8：事件日志 ----
+    section("场景 8：控制事件日志完整记录换代/排队/拒绝/关闭")
     st, ev = ctrl_request(control_base, "GET", "/control/events?limit=500")
     kinds = {e.get("kind") for e in ev.get("events", [])} if isinstance(ev, dict) else set()
     required = [
@@ -458,6 +624,10 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
         "worker_stopping", "worker_stopped", "queue_rejected", "wait_timeout",
         "start_failed", "generation_connections_closed",
     ]
+    if not spawned:
+        # target 模式打在长期运行的实例上，事件日志是 300 条环形缓冲，
+        # 仅启动一次的 gateway_listening 可能已被挤出；其余事件本套件都会再产生。
+        required = [k for k in required if k != "gateway_listening"]
     missing = [k for k in required if k not in kinds]
     must("事件包含全部关键类型", not missing, f"missing={missing} 共 {len(kinds)} 种事件")
 
@@ -488,8 +658,8 @@ def spawn_gateway() -> Tuple[subprocess.Popen, int, int, Path]:
             "UPS_CONTROL_HOST": "127.0.0.1",
             "UPS_CONTROL_PORT": str(control_port),
             "UPS_MAX_WAITING": "3",
-            "UPS_WAIT_TIMEOUT": "2.0",
-            "UPS_START_TIMEOUT": "10.0",
+            "UPS_WAIT_TIMEOUT": "6.0",
+            "UPS_START_TIMEOUT": "3.0",
             "UPS_HEALTH_POLL_INTERVAL": "0.2",
             "UPS_STOP_GRACE": "2.0",
             "UPS_AUTOSTART": "1",

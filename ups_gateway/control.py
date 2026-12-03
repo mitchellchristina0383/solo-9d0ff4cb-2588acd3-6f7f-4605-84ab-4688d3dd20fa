@@ -8,13 +8,35 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .events import EventLog
-from .supervisor import StartFailed, Supervisor
+from .supervisor import HealthSim, StartFailed, Supervisor
 
 
 class StartRequest(BaseModel):
     # true 时拉起的 worker 以失败模式启动（立即非零退出），用于演练启动失败
     simulate_failure: bool = Field(default=False, description="模拟子进程启动失败")
     reason: Optional[str] = Field(default=None, description="可选的操作原因，记入事件日志")
+    # —— 就绪判定演练参数（可选，默认全部关闭，不影响正常换代）——
+    # worker 收到 /healthz 后延迟多少秒回包（>0 用于制造迟到回包 / 启动超时）
+    health_delay_s: float = Field(
+        default=0.0, ge=0.0, le=120.0, description="健康回包延迟秒数（演练启动超时）"
+    )
+    # >0 时把健康响应按该字节数拆成多次 TCP 写入（演练健康响应分段到达）
+    health_chunk_size: int = Field(
+        default=0, ge=0, le=65536, description="健康响应分段字节数（0=不分段）"
+    )
+    # 分段写入之间的间隔秒数
+    health_chunk_delay_s: float = Field(
+        default=0.0, ge=0.0, le=30.0, description="健康响应分段写入间隔秒数"
+    )
+
+
+def _build_health_sim(req: StartRequest) -> Optional[HealthSim]:
+    sim = HealthSim(
+        delay_s=req.health_delay_s,
+        chunk_size=req.health_chunk_size,
+        chunk_delay_s=req.health_chunk_delay_s,
+    )
+    return sim if sim.enabled() else None
 
 
 class RestartRequest(BaseModel):
@@ -78,7 +100,9 @@ def create_control_app(supervisor: Supervisor, events: EventLog) -> FastAPI:
     async def start(req: StartRequest) -> Any:
         try:
             gen = await supervisor.start(
-                simulate_failure=req.simulate_failure, reason=req.reason
+                simulate_failure=req.simulate_failure,
+                reason=req.reason,
+                health_sim=_build_health_sim(req),
             )
         except StartFailed as exc:
             return _start_failed_response(exc)
@@ -86,6 +110,7 @@ def create_control_app(supervisor: Supervisor, events: EventLog) -> FastAPI:
             "ok": True,
             "action": "start",
             "simulate_failure": req.simulate_failure,
+            "health_sim": gen.health_sim.__dict__ if gen.health_sim else None,
             "active": gen.public(),
             "note": "若此前存在旧代际，已完成原子切换并退役；旧代际名下连接已随其退出关闭。",
         }

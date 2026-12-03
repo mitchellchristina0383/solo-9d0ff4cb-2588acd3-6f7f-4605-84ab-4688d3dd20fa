@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import os
 import signal
 import socket
@@ -78,6 +79,23 @@ class FrontSession:
 
 
 @dataclass
+class HealthSim:
+    """就绪探测演练参数（仅由 /control/start 显式请求时启用，默认全部关闭）。
+
+    - delay_s：worker 收到 /healthz 后先等这么久再回包，用于制造"迟到回包"；
+    - chunk_size / chunk_delay_s：把健康响应拆成多次 TCP 写入，用于演练
+      "健康响应分段到达"；chunk_size<=0 时一次性回完整响应。
+    """
+
+    delay_s: float = 0.0
+    chunk_size: int = 0
+    chunk_delay_s: float = 0.0
+
+    def enabled(self) -> bool:
+        return self.delay_s > 0 or (self.chunk_size > 0 and self.chunk_delay_s > 0)
+
+
+@dataclass
 class Generation:
     gid: str
     index: int
@@ -91,6 +109,8 @@ class Generation:
     ready: bool = False
     # spawning -> ready -> retiring -> stopped ; 失败为 failed ; 异常退出为 crashed
     state: str = "spawning"
+    # 本代际的健康探测演练参数（默认空：真实一次性健康响应）
+    health_sim: Optional[HealthSim] = None
     log_tail: Deque[str] = field(default_factory=lambda: deque(maxlen=80))
     # 钉在本代际上的前端会话 / 中继泵任务
     sessions: Set[FrontSession] = field(default_factory=set)
@@ -232,18 +252,25 @@ class Supervisor:
         *,
         simulate_failure: bool = False,
         reason: Optional[str] = None,
+        health_sim: Optional[HealthSim] = None,
     ) -> Generation:
         """拉起新一代 worker；就绪后原子切换为 active，并退役旧代际。
 
         simulate_failure=True 时子进程以 UPS_FAIL_START=1 启动，会立即非零退出，
         用于验证启动失败路径；此时 active 保持不变（可能为 None）。
+        health_sim 用于演练就绪判定本身（分段健康响应 / 迟到回包），仅在显式
+        传入且启用时通过环境变量告知 worker，正常换代路径完全不受影响。
         """
         async with self._control_lock:
             index = next(self._gen_seq)
             gid = f"gen-{index:03d}-{uuid.uuid4().hex[:8]}"
             port = free_loopback_port()
             gen = Generation(
-                gid=gid, index=index, port=port, fail_mode=simulate_failure
+                gid=gid,
+                index=index,
+                port=port,
+                fail_mode=simulate_failure,
+                health_sim=health_sim,
             )
             self.generations[gid] = gen
 
@@ -252,6 +279,10 @@ class Supervisor:
             env["UPS_WORKER_PORT"] = str(port)
             if simulate_failure:
                 env["UPS_FAIL_START"] = "1"
+            if health_sim is not None and health_sim.enabled():
+                env["UPS_HEALTH_DELAY_S"] = str(health_sim.delay_s)
+                env["UPS_HEALTH_CHUNK_SIZE"] = str(health_sim.chunk_size)
+                env["UPS_HEALTH_CHUNK_DELAY_S"] = str(health_sim.chunk_delay_s)
 
             cmd = [
                 sys.executable,
@@ -394,10 +425,48 @@ class Supervisor:
         except Exception:  # noqa: BLE001
             pass
 
-    async def _probe_health(self, gen: Generation) -> bool:
+    # 单次健康探测允许读取的最大响应字节数（健康响应只有几百字节，
+    # 设上限防止对端持续发送导致探测协程被无限拖住）。
+    HEALTH_MAX_BYTES = 16 * 1024
+
+    @staticmethod
+    def _is_health_ok(data: bytes) -> bool:
+        """对收齐的完整 HTTP 响应做就绪判定：HTTP/1.x 200 且 JSON 体确认 ok=true。
+
+        状态行做前缀/状态码校验；响应体用 json 解析后判定，兼容空格/换行等
+        合法 JSON 写法（FastAPI 默认输出 ``"ok": true`` 带空格，不能用裸字节
+        串 ``"ok":true`` 精确匹配，否则真实健康响应永远判定失败）。
+        """
+        head, sep, body = data.partition(b"\r\n\r\n")
+        first = head.split(b"\r\n", 1)[0]
+        if not (first.startswith(b"HTTP/1.") and b" 200" in first):
+            return False
+        if not sep:
+            return False
+        try:
+            payload = json.loads(body.decode("utf-8", "replace"))
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return isinstance(payload, dict) and payload.get("ok") is True
+
+    async def _probe_health(self, gen: Generation, *, deadline: float) -> bool:
+        """发起一次 /healthz 探测，在 deadline（单调时钟）前收齐并确认才算就绪。
+
+        修复点 1（分段到达）：不再只 read 一次就判定，而是持续读到对端关闭
+        （Connection: close），把分次到达的响应片段完整拼起来再校验，因此健康
+        响应被拆成多个 TCP 段、每段之间有延迟时，只要在时限内收齐并确认成功，
+        仍判为就绪。
+        修复点 2（迟到回包）：所有等待都受本次启动剩余预算 deadline 约束，
+        一旦超过 UPS_START_TIMEOUT 即返回 False；之后才到的回包不可能再让该
+        代际进入就绪。读取总量受 HEALTH_MAX_BYTES 限制。
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.s.worker_host, gen.port), timeout=1.0
+                asyncio.open_connection(self.s.worker_host, gen.port),
+                timeout=min(1.0, remaining),
             )
         except (OSError, asyncio.TimeoutError):
             return False
@@ -408,10 +477,27 @@ class Supervisor:
                 b"Connection: close\r\n\r\n"
             )
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), timeout=1.5)
-            head = data.split(b"\r\n", 1)[0]
-            return head.startswith(b"HTTP/1.") and b" 200" in head and b'"ok":true' in data
-        except (OSError, asyncio.TimeoutError):
+            chunks: List[bytes] = []
+            total = 0
+            # 读到 EOF（worker 用 Connection: close，回完即关）或预算/体积超限。
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    chunk = await asyncio.wait_for(
+                        reader.read(4096), timeout=min(1.5, remaining)
+                    )
+                except (OSError, asyncio.TimeoutError):
+                    return False
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > self.HEALTH_MAX_BYTES:
+                    return False
+            return self._is_health_ok(b"".join(chunks))
+        except OSError:
             return False
         finally:
             try:
@@ -420,8 +506,14 @@ class Supervisor:
                 pass
 
     async def _wait_ready(self, gen: Generation) -> bool:
+        """在 UPS_START_TIMEOUT 内轮询健康探测；只有时限内确认就绪才返回 True。
+
+        每次探测都传入同一个绝对 deadline，探测自身不会越过启动超时；循环在
+        预算用尽后立即退出，因此"上一轮的迟到回包"既不会让本代际上线，也不会
+        占用下一次启动（启动由 _control_lock 串行化，且超时代际随即被回收）。
+        """
         deadline = time.monotonic() + self.s.start_timeout
-        while time.monotonic() < deadline:
+        while True:
             if gen.process is not None and gen.process.returncode is not None:
                 self.events.add(
                     "worker_exited_early",
@@ -430,10 +522,25 @@ class Supervisor:
                 )
                 gen.returncode = gen.process.returncode
                 return False
-            if await self._probe_health(gen):
+            if time.monotonic() >= deadline:
+                self.events.add(
+                    "ready_timeout",
+                    generation=gen.gid,
+                    timeout_s=self.s.start_timeout,
+                )
+                return False
+            if await self._probe_health(gen, deadline=deadline):
+                # 双保险：探测返回与最终确认之间再核对一次绝对时限，
+                # 任何迟到确认都不得越过 UPS_START_TIMEOUT。
+                if time.monotonic() >= deadline:
+                    self.events.add(
+                        "ready_timeout",
+                        generation=gen.gid,
+                        timeout_s=self.s.start_timeout,
+                    )
+                    return False
                 return True
-            await asyncio.sleep(self.s.health_interval)
-        return False
+            await asyncio.sleep(min(self.s.health_interval, max(0.0, deadline - time.monotonic())))
 
     async def _watch_process(self, gen: Generation) -> None:
         """单个代际进程的退出守望者。
